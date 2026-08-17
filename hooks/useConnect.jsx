@@ -1,30 +1,20 @@
-import { useMutation, QueryClient } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
 
 export async function connectWallet() {
-  try {
-    if (window.ethereum) {
-      const accounts = await window.ethereum.request({
-        method: "eth_requestAccounts",
-      });
-
-      return {
-        address: accounts && accounts.length > 0 ? (accounts[0]) : null,
-      };
-    } else {
-      throw new Error("No Ethereum Wallet");
-    }
-  } catch (error) {
-    console.log(error);
-    return { address: null };
+  if (typeof window === "undefined" || !window.ethereum) {
+    throw new Error("No Ethereum wallet is available.");
   }
+
+  const accounts = await window.ethereum.request({
+    method: "eth_requestAccounts",
+  });
+  if (!Array.isArray(accounts) || typeof accounts[0] !== "string") {
+    throw new Error("The wallet did not return an account.");
+  }
+
+  return { address: accounts[0] };
 }
 
 export default function useConnect() {
-  const queryClient = new QueryClient();
-
-  return useMutation(() => connectWallet(), {
-    onSettled: () => {
-      queryClient.invalidateQueries();
-    },
-  });
+  return useMutation(connectWallet);
 }

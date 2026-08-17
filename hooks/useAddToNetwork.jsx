@@ -1,63 +1,56 @@
 import * as Fathom from "fathom-client";
-import { useMutation, QueryClient } from "@tanstack/react-query";
-import { FATHOM_EVENTS_ID, FATHOM_DROPDOWN_EVENTS_ID, FATHOM_NO_EVENTS_ID, CHAINS_MONITOR } from "./useAnalytics";
+import { useMutation } from "@tanstack/react-query";
+import { FATHOM_NO_EVENTS_ID, CHAINS_MONITOR } from "./useAnalytics";
 import { connectWallet } from "./useConnect";
 
-const toHex = (num) => {
-  return "0x" + num.toString(16);
-};
+const toHex = (num) => `0x${num.toString(16)}`;
 
 export async function addToNetwork({ address, chain, rpc }) {
-  try {
-    if (window.ethereum) {
-      if (!address) {
-        await connectWallet();
-      }
-
-      const rpcUrls = rpc ? [rpc] : chain.rpc.map((r) => r?.url ?? r)
-
-      const params = {
-        chainId: toHex(chain.chainId), // A 0x-prefixed hexadecimal string
-        chainName: chain.name,
-        nativeCurrency: {
-          name: chain.nativeCurrency.name,
-          symbol: chain.nativeCurrency.symbol, // 2-6 characters long
-          decimals: chain.nativeCurrency.decimals,
-        },
-        rpcUrls,
-        blockExplorerUrls: [
-          chain.explorers && chain.explorers.length > 0 && chain.explorers[0].url
-            ? chain.explorers[0].url
-            : chain.infoURL,
-        ],
-      };
-
-      const result = await window.ethereum.request({
-        method: "wallet_addEthereumChain",
-        params: [params, address],
-      });
-
-      // the 'wallet_addEthereumChain' method returns null if the request was successful
-      if (result === null && CHAINS_MONITOR.includes(chain.chainId)) {
-        Fathom.trackGoal(FATHOM_NO_EVENTS_ID[chain.chainId], 0);
-      }
-
-      return result;
-    } else {
-      throw new Error("No Ethereum Wallet");
-    }
-  } catch (error) {
-    console.log(error);
-    return false;
+  if (typeof window === "undefined" || !window.ethereum) {
+    throw new Error("No Ethereum wallet is available.");
   }
+
+  const connectedAddress = address ?? (await connectWallet()).address;
+  if (!connectedAddress) {
+    throw new Error("Wallet connection did not return an address.");
+  }
+
+  const rpcUrls = (rpc ? [rpc] : chain.rpc.map((entry) => entry?.url ?? entry)).filter(
+    (url) => typeof url === "string" && url.length > 0,
+  );
+  if (rpcUrls.length === 0) {
+    throw new Error("The selected chain does not provide an RPC URL.");
+  }
+
+  const explorerUrl = chain.explorers?.[0]?.url ?? chain.infoURL;
+  const params = {
+    chainId: toHex(chain.chainId),
+    chainName: chain.name,
+    nativeCurrency: {
+      name: chain.nativeCurrency.name,
+      symbol: chain.nativeCurrency.symbol,
+      decimals: chain.nativeCurrency.decimals,
+    },
+    rpcUrls,
+    ...(explorerUrl ? { blockExplorerUrls: [explorerUrl] } : {}),
+  };
+
+  // EIP-3085 accepts exactly one chain parameter object.
+  const result = await window.ethereum.request({
+    method: "wallet_addEthereumChain",
+    params: [params],
+  });
+
+  if (result === null && CHAINS_MONITOR.includes(chain.chainId)) {
+    const eventId = FATHOM_NO_EVENTS_ID[chain.chainId];
+    if (eventId) {
+      Fathom.trackGoal(eventId, 0);
+    }
+  }
+
+  return result;
 }
 
 export default function useAddToNetwork() {
-  const queryClient = new QueryClient();
-
-  return useMutation(addToNetwork, {
-    onSettled: () => {
-      queryClient.invalidateQueries();
-    },
-  });
+  return useMutation(addToNetwork);
 }

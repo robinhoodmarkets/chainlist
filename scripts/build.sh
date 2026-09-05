@@ -1,8 +1,14 @@
 #!/bin/bash
 
 # source .env if it exists
+# `set -a` is scoped tightly around the `.env` load: it exists so that the keys
+# defined there are exported to `next build`, and nothing more. Leaving
+# allexport on for the rest of the script would also export every local
+# variable declared below -- including the untrusted commit message -- into the
+# environment of every child process it spawns.
 set -a
 [ -f .env ] && . .env
+set +a
 
 # find the last commit hash and commit comment and author
 COMMIT_AUTHOR=$(git log -1 --pretty=%an)
@@ -26,9 +32,6 @@ echo "📝 Generating list.js from additionalChainRegistry files..."
 CHAIN_REGISTRY_DIR="constants/additionalChainRegistry"
 LIST_FILE="$CHAIN_REGISTRY_DIR/list.js"
 
-# Find all chainid-*.js files and sort them
-CHAIN_FILES=$(find "$CHAIN_REGISTRY_DIR" -name "chainid-*.js" | sort)
-
 # Generate the list.js content
 echo "// Auto-generated file - do not edit manually" > "$LIST_FILE"
 echo "" >> "$LIST_FILE"
@@ -36,17 +39,55 @@ echo "" >> "$LIST_FILE"
 # Generate imports
 IMPORT_COUNT=0
 IMPORT_VARS=""
-for file in $CHAIN_FILES; do
+INVALID_FILES=""
+# The file list is consumed line by line with `read` instead of the previous
+# unquoted `for file in $CHAIN_FILES`, which word-split the list on IFS and so
+# silently mangled any path containing whitespace. Process substitution keeps
+# the loop body in the current shell, so IMPORT_COUNT and IMPORT_VARS survive it.
+while IFS= read -r file; do
+    [ -n "$file" ] || continue
     # Extract filename without extension and path
     filename=$(basename "$file" .js)
     # Extract chain ID from filename (chainid-XXXXX.js -> XXXXX)
-    chain_id=$(echo "$filename" | sed 's/chainid-//')
+    chain_id=${filename#chainid-}
+
+    # This filename is contributor-controlled and is about to be interpolated
+    # verbatim into a generated JavaScript source file. A name such as
+    # `chainid-1";import x from"./evil.js` would terminate the import statement
+    # and append attacker-chosen code to list.js, which is then bundled into the
+    # deployed site. Only a plain decimal chain ID can be safely emitted, so
+    # anything else is rejected and fails the build rather than being written out.
+    case "$chain_id" in
+        ''|*[!0-9]*)
+            echo "  ✗ Rejected $file: chain ID must be a non-empty decimal number"
+            INVALID_FILES="$INVALID_FILES $file"
+            continue
+            ;;
+    esac
+
     # Generate import statement with descriptive variable name
     import_var="chain_${chain_id}"
     echo "import {data as $import_var} from \"./$filename.js\"" >> "$LIST_FILE"
     IMPORT_VARS="$IMPORT_VARS $import_var"
     IMPORT_COUNT=$((IMPORT_COUNT + 1))
-done
+done < <(find "$CHAIN_REGISTRY_DIR" -name "chainid-*.js" | LC_ALL=C sort)
+
+# Fail loudly on a rejected filename. Emitting a partial list.js and continuing
+# would ship a chain registry that is silently missing entries.
+if [ -n "$INVALID_FILES" ]; then
+  echo ""
+  echo "🚨 Invalid chain registry filename(s):$INVALID_FILES"
+  echo "   Expected $CHAIN_REGISTRY_DIR/chainid-<decimal>.js"
+  exit 1
+fi
+
+# An empty result means the directory moved or `find` failed. Without this guard
+# the build would happily produce an empty overwrittenChains array.
+if [ "$IMPORT_COUNT" -eq 0 ]; then
+  echo ""
+  echo "🚨 No chainid-*.js files found in $CHAIN_REGISTRY_DIR"
+  exit 1
+fi
 
 echo "" >> "$LIST_FILE"
 echo "" >> "$LIST_FILE"
@@ -60,7 +101,7 @@ echo "]" >> "$LIST_FILE"
 
 echo "✅ Generated $LIST_FILE with $IMPORT_COUNT chain imports"
 
-if [ -n "$ONLY_LIST_FILE" ]; then
+if [ -n "${ONLY_LIST_FILE:-}" ]; then
   echo "ONLY_LIST_FILE is set, exiting after generating list.js"
   exit 0
 fi
@@ -88,7 +129,10 @@ if [ $BUILD_TIME_MIN -gt 0 ]; then
 fi
 
 # find the parent directory name of the file _buildManifest.js within the .next/static directory
-BUILD_ID=$(find .next -name _buildManifest.js | sed 's/\/_buildManifest.js//g' | sed 's/\.next\/static\///g')
+# `head -n 1` keeps this a single value: a stale .next directory can contain more
+# than one _buildManifest.js, which previously produced a multi-line BUILD_ID
+# that was printed and forwarded to build-msg.js as one malformed argument.
+BUILD_ID=$(find .next -name _buildManifest.js | sed 's/\/_buildManifest.js//g' | sed 's/\.next\/static\///g' | head -n 1)
 
 # Only run post-export if the build succeeded
 if [ $BUILD_STATUS -eq 0 ]; then
@@ -124,7 +168,7 @@ echo "📸 $COMMIT_HASH"
 echo "======================="
 echo ""
 
-node ./scripts/build-msg.js $BUILD_STATUS "$BUILD_TIME_STR" "$START_TIME" "$BUILD_ID" "$COMMIT_COMMENT" "$COMMIT_AUTHOR" "$COMMIT_HASH"
+node ./scripts/build-msg.js "$BUILD_STATUS" "$BUILD_TIME_STR" "$START_TIME" "$BUILD_ID" "$COMMIT_COMMENT" "$COMMIT_AUTHOR" "$COMMIT_HASH"
 
 # exit with the build status
 exit $BUILD_STATUS

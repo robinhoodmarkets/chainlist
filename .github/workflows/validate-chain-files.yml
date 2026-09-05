@@ -1,10 +1,46 @@
 name: Validate Chain Files
 
+# `pull_request`, not `pull_request_target`.
+#
+# This job's whole purpose is to look at the code a pull request proposes, and
+# the two triggers disagree about what "the code" is:
+#
+#   * `pull_request_target` runs in the context of the BASE branch. `github.sha`
+#     and `github.event.pull_request.base.sha` are both base commits, and
+#     `actions/checkout` without an explicit `ref:` checks out the base branch.
+#     The previous version of this workflow diffed those two base commits, so the
+#     file list it produced never contained the pull request's changes: it was
+#     empty on essentially every run, the validation step took the "No relevant
+#     files changed." early exit, and the job reported success without having
+#     validated anything.
+#   * `pull_request_target` also hands a read-write token and the repository
+#     secrets to a workflow triggered by an untrusted fork. The obvious one-line
+#     "fix" for the empty diff -- adding `ref: github.event.pull_request.head.sha`
+#     to the checkout -- would have turned this file into remote code execution
+#     with a write token, because the steps below install the pull request's
+#     lockfile, run its build and `import()` its chain files.
+#
+# `pull_request` checks out the merge of the pull request and its base, and gives
+# fork pull requests a read-only token with no secrets, which is the correct
+# privilege level for validating untrusted input. Nothing here reads a secret
+# (verified: no `secrets.*` reference in this file), so nothing is lost.
 on:
-  pull_request_target:
+  pull_request:
     paths:
       - 'constants/additionalChainRegistry/*'
       - 'constants/extraRpcs.js'
+
+# Least privilege: this job reads the repository and reports through the job
+# summary. It needs no write scope at all. Without this block the job inherits
+# the repository-wide default, which on older repositories is write-all.
+permissions:
+  contents: read
+
+# Superseded runs on the same pull request are pointless -- only the latest push
+# can pass or fail meaningfully.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   validate:
@@ -12,7 +48,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 100
+          # Depth 2 is exactly what the diff below needs. The `pull_request`
+          # event checks out the merge commit refs/pull/N/merge, whose first
+          # parent is the base branch tip and whose second parent is the pull
+          # request head, so HEAD^1..HEAD is precisely the set of changes this
+          # pull request introduces.
+          fetch-depth: 2
 
       - uses: pnpm/action-setup@v6
         name: Install pnpm
@@ -25,48 +66,56 @@ jobs:
           node-version: 22.13
           cache: 'pnpm'
 
-      - name: Set changed files
-        id: files
+      # Diffing and validating in a single step, with the file lists held in
+      # shell variables.
+      #
+      # The previous version split this in two and passed the lists between them
+      # by appending `NAME=$(git diff ...)` to $GITHUB_ENV. That round-trip is an
+      # injection sink: any newline that reaches the value defines further
+      # environment variables for every later step in the job, and the values
+      # here are derived from paths inside an untrusted pull request.
+      - name: Validate chain and extraRpcs files
+        env:
+          # `set -u` below would abort on this being unset when a caller runs the
+          # step outside the pull_request event.
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          echo "FILES_CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.sha }} | grep 'constants/additionalChainRegistry/' | tr '\n' ' ' | sed 's/ $//' || true)" >> $GITHUB_ENV
-          echo "EXTRA_RPC_CHANGED=$(git diff --name-only ${{ github.event.pull_request.base.sha }} ${{ github.sha }} | grep 'constants/extraRpcs.js' | tr '\n' ' ' | sed 's/ $//' || true)" >> $GITHUB_ENV
+          set -euo pipefail
 
-      - name: Validate chain and extracRpcs files
-        run: |
           node -v
+          echo "Base branch: $BASE_REF"
+
+          # --diff-filter=ACMR drops deletions. A deleted chain file used to be
+          # handed to the validator, which tried to import a path that no longer
+          # exists and failed the pull request with a module-resolution error
+          # instead of accepting a legitimate removal.
+          CHANGED="$(git diff --name-only --diff-filter=ACMR HEAD^1 HEAD)"
+
+          FILES_CHANGED="$(printf '%s\n' "$CHANGED" | { grep '^constants/additionalChainRegistry/' || true; } | tr '\n' ' ' | sed 's/ *$//')"
+          EXTRA_RPC_CHANGED="$(printf '%s\n' "$CHANGED" | { grep '^constants/extraRpcs\.js$' || true; } | tr '\n' ' ' | sed 's/ *$//')"
+
           echo "Files changed: $FILES_CHANGED"
           echo "Extra RPC files changed: $EXTRA_RPC_CHANGED"
+
           if [ -z "$FILES_CHANGED" ] && [ -z "$EXTRA_RPC_CHANGED" ]; then
             echo "No relevant files changed."
             exit 0
           fi
-          pnpm install --frozen-lockfile
-          ONLY_LIST_FILE=true pnpm run build
-          node .github/scripts/validate-chain-files.js
-          
-        env:
-          FILES_CHANGED: ${{ env.FILES_CHANGED }}
-          EXTRA_RPC_CHANGED: ${{ env.EXTRA_RPC_CHANGED }}
 
-      - name: Comment on PR if validation fails
-        if: failure()
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const fs = require('fs');
-            let errorContent = 'See workflow logs for details.';
-            
-            try {
-              if (fs.existsSync('/tmp/validation-errors.txt')) {
-                errorContent = fs.readFileSync('/tmp/validation-errors.txt', 'utf8');
-              }
-            } catch (error) {
-              console.log('Could not read validation errors file:', error.message);
-            }
-            
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: "Validation failed for chain files. Please check the workflow logs for details.\n\nError message:\n```\n" + errorContent + "\n```"
-            })
+          # --ignore-scripts: a fork pull request can edit package.json and
+          # pnpm-lock.yaml, so lifecycle scripts here would run dependency code
+          # chosen by the pull request author. The build does not need them.
+          pnpm install --frozen-lockfile --ignore-scripts
+
+          ONLY_LIST_FILE=true pnpm run build
+
+          FILES_CHANGED="$FILES_CHANGED" EXTRA_RPC_CHANGED="$EXTRA_RPC_CHANGED" \
+            node .github/scripts/validate-chain-files.js
+
+      # The `Comment on PR if validation fails` step that used to live here has
+      # been removed rather than ported. It called github.rest.issues.createComment,
+      # which needs `pull-requests: write` -- a scope a fork pull request's token
+      # does not have under `pull_request`, so it would have failed with 403 on
+      # exactly the contributions it was meant to help. It also duplicated output:
+      # .github/scripts/validate-chain-files.js already writes every error to
+      # $GITHUB_STEP_SUMMARY, which renders on the run page for forks too.

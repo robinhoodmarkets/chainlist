@@ -62,8 +62,23 @@ export function useDebounce(value, delay) {
   return debouncedValue;
 }
 
-export const fetcher = (...args) => fetch(...args).then((res) => res.json());
-
+// The `fetcher` that used to sit here has been removed:
+//
+//   export const fetcher = (...args) => fetch(...args).then((res) => res.json());
+//
+// It had no importers. Every module that imports from this barrel takes a named
+// binding (renderProviderText, notTranslation, formatAddress, getProvider,
+// isTestnet), there is no namespace import of "../utils" and no re-export, and
+// the only consumer of a symbol called `fetcher` -- pages/api/chain/[chain].js --
+// imports it from utils/fetch.js instead.
+//
+// Keeping it was actively harmful rather than merely unused: utils/fetch.js
+// exports a `fetcher` of the same name that checks res.ok and applies a timeout,
+// so the two names differed only in whether they validated the response. A
+// contributor who let an editor auto-import `fetcher` from "../../utils" would
+// silently get the version that treats a 404 or a 502 HTML error page as a
+// successful payload, which is the exact defect utils/fetch.js was hardened
+// against. Deleted rather than hardened, so that one name has one meaning.
 export const renderProviderText = (address) => {
   if (address) {
     const providerTextList = {
@@ -95,16 +110,10 @@ export const notTranslation =
     }
   };
 
-const TESTNET_KEYWORDS = ['test', 'devnet', 'sepolia', 'goerli', 'mumbai', 'fuji', 'amoy', 'hoodi'];
+const TESTNET_KEYWORDS = ["test", "devnet", "sepolia", "goerli", "mumbai", "fuji", "amoy", "hoodi"];
 
 export const isTestnet = (chain) => {
-  const lowercaseValues = [
-    chain.name,
-    chain.title,
-    chain.network
-  ].map((val) => val?.toLowerCase());
+  const lowercaseValues = [chain.name, chain.title, chain.network].map((val) => val?.toLowerCase());
 
-  return TESTNET_KEYWORDS.some((keyword) =>
-    lowercaseValues.some((val) => val?.includes(keyword))
-  );
+  return TESTNET_KEYWORDS.some((keyword) => lowercaseValues.some((val) => val?.includes(keyword)));
 };

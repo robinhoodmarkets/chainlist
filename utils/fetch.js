@@ -4,16 +4,66 @@ import fetch from "node-fetch";
 import { overwrittenChains } from "../constants/additionalChainRegistry/list.js";
 import { isTestnet } from "./index.js";
 
-export const fetcher = (...args) => fetch(...args).then((res) => res.json());
+// Build-time HTTP requests need both an explicit success check and a deadline.
+//
+// Previously these helpers were `fetch(url).then((res) => res.json())`, which
+// treats every response as success. A 404 or a 502 HTML error page from
+// chainid.network, api.llama.fi or chainlist.org therefore either threw an opaque
+// JSON parse error with no status code and no URL, or -- when the upstream
+// returned a JSON error envelope -- was cached and merged into the generated chain
+// data as if it were a chain list. With no timeout, a request that never answers
+// hangs the build indefinitely instead of failing.
+const DEFAULT_TIMEOUT_MS = 30_000;
 
-const cache = {};
-export const fetchWithCache = async (url) => {
-  if (cache[url]) {
-    return cache[url];
+async function fetchJson(url, options = {}) {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...fetchOptions } = options;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetch(url, { ...fetchOptions, signal: controller.signal });
+
+    if (!res.ok) {
+      throw new Error(`Request to ${url} failed: ${res.status} ${res.statusText}`);
+    }
+
+    return await res.json();
+  } catch (error) {
+    if (error.name === "AbortError") {
+      throw new Error(`Request to ${url} timed out after ${timeoutMs}ms`);
+    }
+    throw error;
+  } finally {
+    // Always clear the timer, otherwise a successful request keeps the Node
+    // event loop alive for the remainder of the timeout window.
+    clearTimeout(timeout);
   }
-  const data = await fetch(url).then((res) => res.json());
-  cache[url] = data;
-  return data;
+}
+
+export const fetcher = (url, options) => fetchJson(url, options);
+
+const cache = new Map();
+export const fetchWithCache = async (url) => {
+  // A Map is used rather than a plain object so that a URL such as
+  // "__proto__" or "constructor" cannot collide with Object.prototype, and
+  // `has` distinguishes a cached falsy payload from a cache miss -- the previous
+  // `if (cache[url])` re-fetched every time the upstream legitimately returned
+  // an empty or falsy body.
+  if (cache.has(url)) {
+    return cache.get(url);
+  }
+
+  // The in-flight promise is cached, not the resolved value, so concurrent
+  // callers for the same URL share one request instead of racing two.
+  const pending = fetchJson(url).catch((error) => {
+    // A failed request must not be cached, or every later caller in the same
+    // process replays the same failure and a transient blip becomes permanent.
+    cache.delete(url);
+    throw error;
+  });
+
+  cache.set(url, pending);
+  return pending;
 };
 
 function removeEndingSlashObject(rpc) {

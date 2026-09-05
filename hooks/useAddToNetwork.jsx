@@ -1,5 +1,5 @@
 import * as Fathom from "fathom-client";
-import { useMutation, QueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { FATHOM_EVENTS_ID, FATHOM_DROPDOWN_EVENTS_ID, FATHOM_NO_EVENTS_ID, CHAINS_MONITOR } from "./useAnalytics";
 import { connectWallet } from "./useConnect";
 
@@ -14,7 +14,7 @@ export async function addToNetwork({ address, chain, rpc }) {
         await connectWallet();
       }
 
-      const rpcUrls = rpc ? [rpc] : chain.rpc.map((r) => r?.url ?? r)
+      const rpcUrls = rpc ? [rpc] : chain.rpc.map((r) => r?.url ?? r);
 
       const params = {
         chainId: toHex(chain.chainId), // A 0x-prefixed hexadecimal string
@@ -47,17 +47,31 @@ export async function addToNetwork({ address, chain, rpc }) {
       throw new Error("No Ethereum Wallet");
     }
   } catch (error) {
-    console.log(error);
+    // console.error rather than console.log: this is an error path, and browser
+    // devtools/error reporters filter and group by level.
+    console.error(error);
     return false;
   }
 }
 
 export default function useAddToNetwork() {
-  const queryClient = new QueryClient();
+  // useQueryClient() reads the client that pages/_app.js put on the context.
+  // `new QueryClient()` built a second, empty client on every render instead, so
+  // the invalidation below ran against a cache holding no queries at all and did
+  // nothing -- after adding a chain, the connected-account state was never
+  // re-read.
+  const queryClient = useQueryClient();
 
   return useMutation(addToNetwork, {
     onSettled: () => {
-      queryClient.invalidateQueries();
+      // Scoped to the "accounts" key (hooks/useAccount.jsx) -- the only query
+      // whose result this mutation can change, because addToNetwork may trigger
+      // a wallet connect. An unfiltered invalidateQueries() would additionally
+      // restart every per-RPC latency probe rendered by useRPCData, which is
+      // dozens to hundreds of requests that already refresh on their own 60s
+      // interval. The object form is used because the positional-queryKey
+      // overload is deprecated in @tanstack/react-query v4.
+      queryClient.invalidateQueries({ queryKey: ["accounts"] });
     },
   });
 }

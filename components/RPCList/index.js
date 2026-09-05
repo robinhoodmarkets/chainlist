@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { notTranslation as useTranslations } from "../../utils";
 import CopyUrl from "../CopyUrl";
-import useRPCData from "../../hooks/useRPCData";
+import useRPCData, { isWebSocketUrl } from "../../hooks/useRPCData";
 import useAddToNetwork from "../../hooks/useAddToNetwork";
 import { useRpcStore } from "../../stores";
 import { renderProviderText } from "../../utils";
@@ -11,13 +11,31 @@ import useAccount from "../../hooks/useAccount";
 export default function RPCList({ chain, lang }) {
   const [sortChains, setSorting] = useState(true);
 
-  const urlToData = chain.rpc.reduce((all, c) => ({ ...all, [c.url]: c }), {});
+  // A Map filled in one pass, not `reduce((all, c) => ({ ...all, [c.url]: c }), {})`.
+  //
+  // That spread rebuilt the whole accumulator once per RPC, so building the
+  // lookup was O(n^2) in both time and allocations -- and it ran on every single
+  // render of this component, which re-renders on each of the per-RPC latency
+  // probes as they settle. A Map also keeps URLs off Object.prototype, so an
+  // endpoint whose url is "constructor" or "toString" cannot return a function
+  // from this lookup; the values come from the chain registry and the live
+  // chainid.network feed, neither of which this component controls.
+  //
+  // utils/fetch.js populateChain() normalises every entry to { url, ... } before
+  // it reaches this component, so c.url is always a string here.
+  const urlToData = useMemo(() => new Map(chain.rpc.map((c) => [c.url, c])), [chain.rpc]);
 
   const chains = useRPCData(chain.rpc);
 
   const data = useMemo(() => {
+    // [...chains], not chains: Array.prototype.sort sorts in place, so this used
+    // to reorder the array react-query itself returned, from inside a useMemo
+    // during the render phase. Mutating state owned by another library while
+    // rendering is exactly what React's strict mode double-render is meant to
+    // catch, and it made the sort order depend on how many times this component
+    // happened to render.
     const sortedData = sortChains
-      ? chains?.sort((a, b) => {
+      ? [...chains].sort((a, b) => {
           if (a.isLoading) {
             return 1;
           }
@@ -38,12 +56,33 @@ export default function RPCList({ chain, lang }) {
             return -1;
           }
           if (h1 === h2) {
-            if (l1 - l2 < 0) {
-              return -1;
-            } else {
-              return 1;
+            // `l1 - l2 < 0 ? -1 : 1` returned 1 for BOTH compare(a,b) and
+            // compare(b,a) whenever the two latencies were equal, which is the
+            // common case rather than an edge case: formatData in
+            // hooks/useRPCData.js sets latency to null when a probe reports no
+            // height, and `null - null` is 0, so every pair of not-yet-answered
+            // rows at the same height compared as "a after b" in both
+            // directions. An inconsistent comparator leaves the resulting order
+            // unspecified -- V8 is free to produce any permutation and gives a
+            // different one depending on array length, because its TimSort
+            // switches between insertion sort and merge sort at 22 elements.
+            //
+            // `!latencyDelta` covers both tie shapes: 0 for equal latencies, and
+            // NaN when either side is undefined (`undefined - 5`).
+            const latencyDelta = l1 - l2;
+
+            if (!latencyDelta) {
+              return 0;
             }
+
+            return latencyDelta < 0 ? -1 : 1;
           }
+
+          // Previously the function ended here with no return, yielding undefined,
+          // which sort() coerces to NaN and then treats as 0. Returning 0
+          // explicitly makes "these two compare equal" the deliberate answer
+          // rather than a fall-through.
+          return 0;
         })
       : chains;
 
@@ -63,7 +102,12 @@ export default function RPCList({ chain, lang }) {
         trust = "orange";
       }
 
-      if (url.includes("wss://") || url.includes("API_KEY")) disableConnect = true;
+      // isWebSocketUrl, shared with hooks/useRPCData.js, replaces
+      // `url.includes("wss://")`. wallet_addEthereumChain accepts HTTP(S)
+      // endpoints only, and the old test did not match the ws:// endpoint that
+      // ships in constants/additionalChainRegistry/chainid-1919.js -- chain 1919
+      // therefore offered an "Add to wallet" button that could only ever fail.
+      if (isWebSocketUrl(url) || url.includes("API_KEY")) disableConnect = true;
 
       const lat = latency ? (latency / 1000).toFixed(3) + "s" : null;
 
@@ -72,7 +116,12 @@ export default function RPCList({ chain, lang }) {
         data: { ...data, height, latency: lat, trust, disableConnect },
       };
     });
-  }, [chains]);
+    // sortChains belongs in this list: the Pause/Resume Sorting button toggles it
+    // and the callback above branches on it. It was omitted, so the button only
+    // appeared to work because useQueries hands back a new array identity on
+    // essentially every render, which invalidated the memo for an unrelated
+    // reason.
+  }, [chains, sortChains]);
 
   return (
     <div className="shadow dark:bg-[#0D0D0D] bg-white p-8 rounded-[10px] flex flex-col gap-3 col-span-full relative overflow-x-auto">
@@ -119,7 +168,7 @@ export default function RPCList({ chain, lang }) {
                 values={item}
                 chain={chain}
                 key={"rpc" + index}
-                privacy={urlToData[item.data.url]}
+                privacy={urlToData.get(item.data.url)}
                 lang={lang}
                 className="bg-inherit"
               />

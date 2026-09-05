@@ -8,7 +8,8 @@
 
 const fs = require("fs");
 const path = require("path");
-const { execSync } = require("child_process");
+const { execFileSync } = require("child_process");
+const { pathToFileURL } = require("url");
 
 /**
  * Check JavaScript syntax validity by attempting to import the ES module
@@ -17,20 +18,45 @@ function checkJsSyntax(filePath, fileName) {
   console.log(`Checking ${fileName} for valid JavaScript syntax...`);
 
   try {
-    // Try to import the module - this will catch syntax errors
-    execSync(`node --input-type=module -e "import '${filePath}'"`, {
+    // Convert the path to a `file://` URL and hand the child process its
+    // arguments as an argv array rather than a single shell string.
+    //
+    // The previous form interpolated the raw path into a shell command
+    // (`node -e "import '<path>'"`), which had two defects:
+    //   1. Any shell metacharacter in the path was executed by the shell, so a
+    //      path chosen by an untrusted contributor could run arbitrary commands.
+    //   2. On Windows the backslashes in an absolute path were consumed as
+    //      JavaScript string escapes, and the remaining bare path was resolved
+    //      as a package specifier. That produced ERR_MODULE_NOT_FOUND, which the
+    //      handler below then reported as "Invalid syntax" -- a false failure on
+    //      every Windows checkout.
+    // A `file://` URL is unambiguous on every platform, and `execFileSync`
+    // without `shell` never invokes a shell, so neither defect can recur.
+    const specifier = pathToFileURL(filePath).href;
+    execFileSync(process.execPath, ["--input-type=module", "-e", `import ${JSON.stringify(specifier)}`], {
       encoding: "utf-8",
       stdio: "pipe",
     });
     console.log(`✓ ${fileName} has valid JavaScript syntax`);
   } catch (error) {
-    const errorOutput = error.stderr || error.stdout || error.message;
-    // Extract the relevant error line
+    const errorOutput = error.stderr || error.stdout || error.message || "";
     const syntaxMatch = errorOutput.match(/SyntaxError: (.+)/);
-    const errorMsg = syntaxMatch ? syntaxMatch[1] : "Invalid syntax";
-    console.error(`ERROR: Invalid JavaScript syntax in ${fileName}`);
-    console.error(`  ${errorMsg}`);
-    throw new Error(`Invalid JavaScript syntax in ${fileName}: ${errorMsg}`);
+
+    if (syntaxMatch) {
+      const errorMsg = syntaxMatch[1].trim();
+      console.error(`ERROR: Invalid JavaScript syntax in ${fileName}`);
+      console.error(`  ${errorMsg}`);
+      throw new Error(`Invalid JavaScript syntax in ${fileName}: ${errorMsg}`);
+    }
+
+    // The module failed to load for a reason other than bad syntax (module
+    // resolution, a throwing top-level statement, and so on). Report the real
+    // error instead of mislabelling it as a syntax error, otherwise the failure
+    // message sends contributors looking for a typo that does not exist.
+    const firstLine = errorOutput.split("\n").find((line) => line.trim().length > 0) || "unknown error";
+    console.error(`ERROR: Could not load ${fileName}`);
+    console.error(`  ${firstLine.trim()}`);
+    throw new Error(`Could not load ${fileName}: ${firstLine.trim()}`);
   }
 }
 
